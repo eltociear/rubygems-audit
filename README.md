@@ -69,7 +69,20 @@ release tasks run `gem push`, CLIs install shell completions into `~/.bashrc`, a
 (`--verbose`) that never touches the score; risk comes from **combinations** and **when** the
 code runs.
 
-MEASURED_NUMBERS
+Measured on the **top 4,000 gems by all-time downloads** (calibration: the top 1,200 plus every
+gem in the top 4,000 with a native extension or a `rubygems_plugin.rb`, 1,334 gems; held-out:
+the next 812, scanned once with the rules frozen in git):
+
+| | Calibration (1,334) | Held-out (812) |
+| --- | --- | --- |
+| Context-blind pass, HIGH+ | 18 (1.3%) | 5 (0.6%) |
+| `rubygems-audit`, first pass / frozen | 1 | **1 (0.12%)** |
+| `rubygems-audit`, final | **0** | **0** |
+
+The held-out hit was a false positive (a `rm -rf /` example inside a multi-line `desc "..."`
+doc string), fixed after the held-out run; the final held-out 0 is therefore not blind.
+15 inert canaries modelled on real RubyGems incidents (rest-client, strong_password,
+bootstrap-sass, atlas-client, the 2025 fastlane-plugin typosquats) all fire at CRITICAL.
 
 **Full results: [FINDINGS.md](FINDINGS.md).**
 
@@ -94,7 +107,7 @@ Exit code **2** if any target is HIGH or CRITICAL, so it drops straight into CI:
 Platform gems are fetched by their full name (`nokogiri@1.16.0-x86_64-linux`). Runs on Python
 3.9+ with only the standard library.
 
-Tests: `python3 -m unittest` (TEST_COUNTS).
+Tests: `python3 -m unittest` (16 tests: 15 malicious canaries and 10 benign controls run as subtests, plus unit checks).
 
 ## Limitations
 
@@ -106,6 +119,8 @@ Tests: `python3 -m unittest` (TEST_COUNTS).
   wrong, the effect is limited to escalation (HIGH vs CRITICAL) and the load-time-network rule.
 - Compiled code (`.so` / `.bundle` / `.dll` in platform gems, the C in `ext/`) is not
   analysed, beyond the disguised-binary header check.
+- A `Cargo.toml` extension (Rust via rb_sys) runs `cargo build`, so its `build.rs` and crate
+  dependencies run at install. Scan those with [crate-audit](https://github.com/eltociear/crate-audit).
 - Only the latest version is fetched unless you pin one; a lockfile pins them all.
 
 ## Related

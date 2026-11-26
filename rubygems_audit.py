@@ -413,15 +413,18 @@ def _mask_strings(line):
 
 
 def ruby_model(text):
-    """Return (code, in_def, heredoc_lines) where `code` is text with comments blanked (same
+    """Return (code, in_def, msg_lines) where `code` is text with comments blanked (same
     offsets), in_def[i] is True when line i+1 sits inside a method / deferred block, and
-    heredoc_lines is the set of 1-based line numbers inside heredoc bodies."""
+    msg_lines is the set of 1-based line numbers inside the body of a heredoc or multi-line
+    string opened by a message / doc line (desc, puts, raise, banner = ...)."""
     lines = text.split("\n")
     out = []
     in_def = []
     heredoc = set()
     stack = []
     pending = []          # heredoc terminators opened on the current line
+    msg_lines = set()
+    mstr = None           # (quote, is_msg) while inside a multi-line string literal
     in_block_comment = False
     data_section = False
     for idx, raw in enumerate(lines):
@@ -433,9 +436,19 @@ def ruby_model(text):
             heredoc.add(idx + 1)
             out.append(raw)
             in_def.append(any(k in ("def", "deflike") for k in stack))
-            term, squiggly = pending[0]
+            term, squiggly, is_msg = pending[0]
+            if is_msg:
+                msg_lines.add(idx + 1)
             if (raw.strip() if squiggly else raw.rstrip()) == term:
                 pending.pop(0)
+            continue
+        if mstr:
+            out.append(raw)
+            in_def.append(any(k in ("def", "deflike") for k in stack))
+            if mstr[1]:
+                msg_lines.add(idx + 1)
+            if re.search(r"(?<!\\)" + re.escape(mstr[0]), raw):
+                mstr = None
             continue
         if in_block_comment:
             out.append(_blank(raw))
@@ -463,10 +476,16 @@ def ruby_model(text):
             code_line = raw[:h] + " " * (len(raw) - h)
             masked = masked[:h]
         out.append(code_line)
-        for m in _HEREDOC_RE.finditer(masked if h < 0 else masked):
+        is_msg = bool(MSG_LINE_RE.match(raw))
+        for m in _HEREDOC_RE.finditer(masked):
             # skip `a << b` style shifts: heredoc ids are usually UPPER or quoted
             if m.group(1) or m.group(2) or m.group(3).isupper():
-                pending.append((m.group(3), bool(m.group(1))))
+                pending.append((m.group(3), bool(m.group(1)), is_msg))
+        # an unterminated quote opens a multi-line string literal
+        if masked.count('"') % 2 == 1:
+            mstr = ('"', is_msg)
+        elif masked.count("'") % 2 == 1 and "?'" not in masked:
+            mstr = ("'", is_msg)
         start_in = any(k in ("def", "deflike") for k in stack)
         opened_def = False
         loop_open = False
@@ -500,7 +519,7 @@ def ruby_model(text):
                     continue
                 stack.append("deflike" if _DEFLIKE_BLOCK.search(prefix) else "do")
         in_def.append(start_in or opened_def)
-    return "\n".join(out), in_def, heredoc
+    return "\n".join(out), in_def, msg_lines
 
 
 def _decomment_shell(text, path):
@@ -524,9 +543,9 @@ def _scan_text(text, path, findings, info, ctx, gem_files=None):
     """ctx: a ctx kind, or 'lib' (per-line require/runtime from the method model)."""
     is_ruby = not path.lower().endswith(SHELL_EXT)
     if is_ruby:
-        code, in_def, heredoc = ruby_model(text)
+        code, in_def, msg_lines = ruby_model(text)
     else:
-        code, in_def, heredoc = _decomment_shell(text, path), None, set()
+        code, in_def, msg_lines = _decomment_shell(text, path), None, set()
     if not code.strip():
         return
     if ctx == "lib" and SCRIPT_RE.search(code):
@@ -593,8 +612,8 @@ def _scan_text(text, path, findings, info, ctx, gem_files=None):
                 ltxt = ltxt[max(0, off - 150):off + 150]
             f = _item(sev.upper(), pid, pg["name"], pg["desc"], path, n, m.group(0), ltxt)
             f["ctx"] = line_ctx(n)
-            if sev != "info" and pid not in MSG_DEMOTE_EXEMPT and MSG_LINE_RE.match(src_lines[n - 1]):
-                _demote(f, "message text")
+            if sev != "info" and pid not in MSG_DEMOTE_EXEMPT and (n in msg_lines or MSG_LINE_RE.match(src_lines[n - 1])):
+                _demote(f, "message / doc text")
             local.append(f)
             hits += 1
             if pid in LINE_ONCE:
