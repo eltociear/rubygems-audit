@@ -792,6 +792,43 @@ def _scan_text(text, path, findings, info, ctx, gem_files=None):
         add("MEDIUM", "unverified_download", "Unverified Install-Time Download",
             "extension code fetches over the network with no checksum verification in the file")
 
+    # decoded command executed: cmd = Base64.decode64(...); system(cmd)
+    if "encoded_exec" not in live and ("decode64" in code or ".unpack" in code):
+        for dm in re.finditer(r"(?m)^[ \t]*(@{0,2}\w+)\s*=\s*[^\n]{0,60}(?:Base64\.(?:strict_|urlsafe_)?decode64|\.unpack1?\s*\(\s*['\"]m)",
+                              code):
+            v = re.escape(dm.group(1))
+            em = re.search(r"(?:\b(?:system|spawn|exec)\s*\(?\s*|IO\.popen\s*\(\s*|Open3\.\w+\s*\(\s*|`[^`\n]*#\{)%s\b" % v,
+                           code[dm.end():dm.end() + 3000])
+            if em:
+                n = lines.line(dm.end() + em.start())
+                add("HIGH", "encoded_exec", "Decoded Command Executed",
+                    "Decodes a hidden command into %s and runs it" % dm.group(1), n, em.group(0)[:80],
+                    src_lines[n - 1] if n - 1 < len(src_lines) else "")
+                break
+        if not any(f["id"] == "encoded_exec" for f in local):
+            em = re.search(r"\b(?:system|spawn|exec)\s*\(?\s*Base64\.(?:strict_|urlsafe_)?decode64\s*\(|"
+                           r"IO\.popen\s*\(\s*Base64\.(?:strict_|urlsafe_)?decode64\s*\(", code)
+            if em:
+                n = lines.line(em.start())
+                add("HIGH", "encoded_exec", "Decoded Command Executed", "Runs a base64-hidden command", n,
+                    em.group(0)[:80], src_lines[n - 1] if n - 1 < len(src_lines) else "")
+    # remote command loop: a line read from a socket is handed to a shell / Open3 / system
+    if "reverse_shell" not in live and re.search(r"\bTCPSocket\.(?:new|open)|\bTCPServer\.new|tcp_server_loop|\bSocket\.tcp\b", code):
+        for rm in re.finditer(r"(?m)\b(\w+)\s*=\s*\w+\.(?:gets|readline|recv|read|readpartial)\b", code):
+            v = re.escape(rm.group(1))
+            em = re.search(r"(?:\bOpen3\.\w+|\bIO\.popen|\b(?:system|spawn|exec)|%%x\(|`)\s*\(?\s*(?:\"#\{\s*)?%s\b" % v,
+                           code[rm.end():rm.end() + 1500])
+            if em:
+                n = lines.line(rm.end() + em.start())
+                add("CRITICAL", "reverse_shell", "Remote Command Loop",
+                    "Reads commands from a socket and executes them", n, em.group(0)[:80],
+                    src_lines[n - 1] if n - 1 < len(src_lines) else "")
+                break
+    # host fingerprint sent to a raw-IP endpoint from early code: an install / load beacon
+    if early and has_net and has_rawip() and re.search(
+            r"Socket\.gethostname|\bEtc\.getlogin|ENV\s*\[\s*['\"](?:USER|USERNAME|LOGNAME)['\"]|`whoami`|ip_address_list", code):
+        add("HIGH", "host_beacon", "Host Fingerprint Beacon",
+            "Collects hostname / user / IP and sends it to a raw-IP endpoint from code that runs unasked")
     # dropper: write a file (downloaded, or decoded from a literal) and run that same path
     if "dropper" not in live:
         for wm in WRITTEN_PATH_RE.finditer(code):

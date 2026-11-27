@@ -84,6 +84,11 @@ doc string), fixed after the held-out run; the final held-out 0 is therefore not
 15 inert canaries modelled on real RubyGems incidents (rest-client, strong_password,
 bootstrap-sass, atlas-client, the 2025 fastlane-plugin typosquats) all fire at CRITICAL.
 
+**Recall on real malicious gems ([RECALL.md](RECALL.md)):** 825 removed malicious gems from public
+datasets. The 0.1.0 rules flagged 782 / 813 of those with code (blind). 0.2.0 flags 811 / 813 (tuned).
+The held-out recall was 0 / 2 before the post-held-out fixes. Benign HIGH+ on a re-fetched top 600:
+0 before and after.
+
 **Full results: [FINDINGS.md](FINDINGS.md).**
 
 ## Usage
@@ -107,7 +112,7 @@ Exit code **2** if any target is HIGH or CRITICAL, so it drops straight into CI:
 Platform gems are fetched by their full name (`nokogiri@1.16.0-x86_64-linux`). Runs on Python
 3.9+ with only the standard library.
 
-Tests: `python3 -m unittest` (16 tests: 15 malicious canaries and 10 benign controls run as subtests, plus unit checks).
+Tests: `python3 -m unittest` (16 tests: 20 malicious canaries and 10 benign controls run as subtests, plus unit checks).
 
 ## Limitations
 

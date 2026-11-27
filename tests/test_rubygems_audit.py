@@ -30,6 +30,9 @@ EXPECT = {
     "mal-bin-ls-shadow": ("CRITICAL", ["command_shadowing", "dropper"]),
     "mal-rack-env-cookie": ("CRITICAL", ["request_eval"]),
     "mal-extconf-write-run": ("CRITICAL", ["dropper"]),
+    # added after the held-out run (fixes for its misses; see RECALL.md)
+    "mal-extconf-encoded-exec": ("CRITICAL", ["encoded_exec"]),
+    "mal-socket-cmd-loop": ("CRITICAL", ["reverse_shell"]),
     # generic install / load-time shapes
     "mal-extconf-curl-sh": ("CRITICAL", ["download_execute"]),
     "mal-gemspec-exec": ("CRITICAL", ["download_execute"]),
