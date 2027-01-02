@@ -46,7 +46,54 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "0.2.2"
+_PAD = re.compile(r"(?<=\S)[ \t]{5,}")
+_INDENT = re.compile(r"(?m)^[ \t]{201,}")
+
+
+def _unpad(text):
+    """Shorten long blank runs: padding must not carry a call past the reach of a rule."""
+    return _PAD.sub(" " * 4, _INDENT.sub(lambda m: m.group(0)[:200], text))
+
+
+def _text(data):
+    """Bytes of a source file as text. A BOM left in place hides a file from the JSON and Python
+    parsers, PowerShell and .NET also run UTF-16, and a bare CR ends a line for most languages."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        s = data.decode("utf-16", "replace")
+    else:
+        s = data.decode("utf-8-sig", "replace")
+    return _unpad(s.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _binary(data):
+    """A NUL byte near the start, unless a UTF-16 BOM explains it."""
+    return b"\x00" in data[:4096] and data[:2] not in (b"\xff\xfe", b"\xfe\xff")
+
+
+_TOKEN = re.compile(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[\s\S]")
+
+
+def _rx(pattern, flags=0):
+    """re.compile for detection rules, with every open-ended repeat capped. A crafted file of
+    thousands of half-matches ("curl curl curl ...") otherwise costs quadratic time or worse and
+    stalls the scan. Do not use it where a match may be any length, such as comments and strings."""
+    out, opened, atom = [], [], ""
+    for tok in _TOKEN.findall(pattern):
+        if tok in ("*", "+") and atom:
+            most = 300 if atom != "\\s" else 200 if out[-2:-1] == ["^"] else 40    # see _unpad
+            if atom == ")" and any(t[0] == "{" for t in out[start:]):   # a repeat inside a repeat
+                most = 12
+            tok = "{%d,%d}" % (tok == "+", most)
+        elif tok == "(":
+            opened.append(len(out))
+        elif tok == ")":
+            start = opened.pop()
+        atom = tok
+        out.append(tok)
+    return re.compile("".join(out), flags)
+
+
+__version__ = "0.2.3"
 
 API = os.environ.get("RUBYGEMS_AUDIT_API", "https://rubygems.org/api/v1").rstrip("/")
 DL = os.environ.get("RUBYGEMS_AUDIT_DL", "https://rubygems.org/downloads").rstrip("/")
@@ -282,12 +329,12 @@ NEEDLES = {
     "raw_ip_url": ("http",),
     "tls_disabled": ("verify_none", "curl", "wget"),
     "load_time_network": ("net::http", "uri.open", "httparty", "restclient", "faraday", "excon", "tcpsocket",
-                          "open("),
+                          "open"),
     "credential_read": ("credentials", "api_key", ".ssh", ".aws", ".git-cred", ".docker", ".kube", ".npmrc",
                         ".pypirc", ".netrc", "gcloud", ".azure", "solana", ".bundle", "login data", "wallet",
                         "exodus", "electrum"),
     "process_spawn": ("system", "spawn", "exec", "popen", "open3", "%x", "`"),
-    "network": ("net::http", "uri.open", ").read", "open(", "httparty", "restclient", "faraday", "excon",
+    "network": ("net::http", "uri.open", ").read", "open", "httparty", "restclient", "faraday", "excon",
                 "typhoeus", "httpx", "httpclient", "http.", "curl", "socket", "net::ftp", "resolv", "wget",
                 "invoke-webrequest", "downloadfile", "downloadstring", "post_form", "get_response",
                 "request_post", "request_get"),
@@ -308,9 +355,9 @@ SEVERITY_SCORE = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 0}
 SEV_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0, "SAFE": 0}
 _CASE_SENSITIVE = ("crypto_address", "dynamic_eval", "remote_eval", "request_eval", "encoded_eval",
                    "env_exfil", "load_time_network", "network")
-_COMPILED = [(sev, pg, re.compile(rx, 0 if pg["id"] in _CASE_SENSITIVE else re.IGNORECASE))
+_COMPILED = [(sev, pg, _rx(rx, 0 if pg["id"] in _CASE_SENSITIVE else re.IGNORECASE))
              for sev, groups in PATTERNS.items() for pg in groups for rx in pg["regexes"]]
-NET_RE = re.compile(NET_SEND)
+NET_RE = _rx(NET_SEND)
 EXFIL_RE = re.compile(EXFIL_HOST, re.IGNORECASE)
 RAWIP_RE = re.compile(RAW_IP_URL)
 CHECKSUM_RE = re.compile(CHECKSUM)
@@ -326,21 +373,21 @@ FILE_WRITE_RE = re.compile(r"\bFile\.(?:write|binwrite)\s*\(|\bIO\.write\s*\(|\b
                            r"\bFileUtils\.(?:cp|copy|install|mv)\b")
 CRYPTO_RX_RE = re.compile(r"\[13\]\s*\[a-km-zA-HJ-NP-Z1-9\]|\bbc1\[|0x\[a-fA-F0-9\]\{40\}|\[48\]\[0-9AB\]")
 # Remote-source assignment + later eval of that variable (multi-line remote eval)
-REMOTE_ASSIGN_RE = re.compile(r"(?m)^[ \t]*(@{0,2}\w+)\s*=\s*[^\n]{0,120}?" + REMOTE_SRC + r"[^\n]{0,200}$")
-REQ_ASSIGN_RE = re.compile(r"(?m)(?:^|;)[ \t]*(@{0,2}\w+)\s*=\s*(?:(?:request|req)\.)?(?:cookies|params|headers)\s*\[[^\n]{0,80}$|"
+REMOTE_ASSIGN_RE = _rx(r"(?m)^[ \t]*(@{0,2}\w+)\s*=\s*[^\n]{0,120}?" + REMOTE_SRC + r"[^\n]{0,200}$")
+REQ_ASSIGN_RE = _rx(r"(?m)(?:^|;)[ \t]*(@{0,2}\w+)\s*=\s*(?:(?:request|req)\.)?(?:cookies|params|headers)\s*\[[^\n]{0,80}$|"
                            r"(?:^|;)[ \t]*(@{0,2}\w+)\s*=\s*env\s*\[\s*['\"]HTTP_[^\n]{0,80}$|"
                            # any Rack env hash read of the cookie header, however the key is spelled
                            # (bootstrap-sass 3.2.0.3: x = Base64.urlsafe_decode64(e['http_cookie'.upcase]...))
                            r"(?:^|;)[ \t]*(@{0,2}\w+)\s*=\s*[^\n]{0,80}?\b\w+\s*\[\s*['\"](?i:http_cookie|http_x_[\w-]+|"
                            r"rack\.request\.cookie_hash)['\"][^\n]{0,160}$")
-WIN_EXE_RUN_RE = re.compile(r"(?:\b(?:system|spawn|exec)\s*\(?|IO\.popen\s*\(|`|%x\()[^\n]{0,160}?([\w.\-]{1,80}\.exe)\b", re.I)
+WIN_EXE_RUN_RE = _rx(r"(?:\b(?:system|spawn|exec)\s*\(?|IO\.popen\s*\(|`|%x\()[^\n]{0,160}?([\w.\-]{1,80}\.exe)\b", re.I)
 TOOLCHAIN_EXE = re.compile(r"^(?:cl|nmake|link|lib|gcc|g\+\+|make|mingw32-make|cmake|msbuild|devenv|vcvars\w*|where|cmd|"
                            r"powershell|pwsh|ridk|pacman|bash|sh|git|pkg-config|ruby|rake|gem|bundle|cc|ld|ar|strip|"
                            r"windres|dlltool|nasm|yasm|perl|python\w*|reg|tar|7z|unzip|curl|wget|signtool|mt|rc|"
                            r"cygpath|uname)\.exe$", re.I)
 EXEC_SINK_RE = re.compile(r"\b(?:system|exec|spawn|sh|run|popen|capture[23]\w*|popen[23]\w*)\s*[\(\s'\"]|`|%x[\(\[{]|\bOpen3\.|IO\.popen|Kernel\.(?:system|exec|spawn)")
 SCRIPT_RE = re.compile(r"(?m)^(?:\w+\s*=\s*)?OptionParser\.new\b|^[^\s#][^\n]*\bARGV\b|^ARGV\b")
-DEFERRED_RE = re.compile(r"\b(?:proc|lambda|Proc\.new|define_method|define_singleton_method)\s*(?:\([^)]*\))?\s*(?:\{|do\b)|->\s*(?:\([^)]*\))?\s*\{")
+DEFERRED_RE = _rx(r"\b(?:proc|lambda|Proc\.new|define_method|define_singleton_method)\s*(?:\([^)]*\))?\s*(?:\{|do\b)|->\s*(?:\([^)]*\))?\s*\{")
 MSG_LINE_RE = re.compile(
     r"^\s*(?:puts|print|p|pp|warn|abort|raise|fail|say|desc|\$stderr\.|\$stdout\.|STDERR\.|STDOUT\.|"
     r"(?:\w+\.)?(?:logger|log|ui|UI|shell)\.(?:info|warn|debug|error|fatal|message|important|success|say|puts|"
@@ -368,16 +415,16 @@ SHADOW_NAMES = {"ls", "cat", "cp", "mv", "rm", "ps", "grep", "find", "sudo", "su
                 "mkdir", "touch", "less", "more", "vi", "vim", "nano", "ping", "ifconfig", "netstat", "crontab",
                 "passwd", "uname", "date", "head", "tail", "sed", "awk", "xargs", "sort", "du", "df", "mount"}
 # a file written from Ruby (literal path) / downloaded by a shell script, then run
-WRITTEN_PATH_RE = re.compile(r"(?:File\.(?:open|write|binwrite)|IO\.(?:write|binwrite))\s*\(?\s*['\"]([^'\"\n]{3,120})['\"]"
+WRITTEN_PATH_RE = _rx(r"(?:File\.(?:open|write|binwrite)|IO\.(?:write|binwrite))\s*\(?\s*['\"]([^'\"\n]{3,120})['\"]"
                              r"(?:\s*,\s*['\"][wa]b?\+?['\"])?")
-SH_DL_PATH_RE = re.compile(r"\b(?:curl\b[^\n]*?\s-o\s+|wget\b[^\n]*?\s-O\s+)\"?([^\s\"|;&]+)")
+SH_DL_PATH_RE = _rx(r"\b(?:curl\b[^\n]*?\s-o\s+|wget\b[^\n]*?\s-O\s+)\"?([^\s\"|;&]+)")
 SH_CHMOD_X_RE = re.compile(r"\bchmod\s+(?:[0-7]*[1357][0-7]{2}|\+?[ugoa]*\+x)\s+\"?([^\s\"|;&]+)")
 # a browser's credential / cookie database opened from code, and mail sent with hard-coded credentials
 BROWSER_DB_RE = re.compile(r"(?:Google[\\/]+Chrome|BraveSoftware|Microsoft[\\/]+Edge|Opera Software|Mozilla[\\/]+Firefox)"
                            r"[^\n]{0,120}(?:Login Data|Cookies|logins\.json|cookies\.sqlite)")
 MAIL_EXFIL_RE = re.compile(r"System\.Net\.Mail|Net::SMTP\.(?:start|new)|\bsmtp\.(?:gmail|mail\.yahoo|office365|yandex)\.com\b"
                            r"|Mail\.deliver|\bSmtpClient\b")
-B64_LIT_RE = re.compile(r"(?:Base64\.(?:strict_|urlsafe_)?decode64|\.unpack1?)\s*\(?\s*['\"]([A-Za-z0-9+/_=\-\s\\n]{80,})['\"]")
+B64_LIT_RE = _rx(r"(?:Base64\.(?:strict_|urlsafe_)?decode64|\.unpack1?)\s*\(?\s*['\"]([A-Za-z0-9+/_=\-\s\\n]{80,})['\"]")
 
 
 def _item(sev, pid, name, desc, path, n, matched="", ctx=""):
@@ -403,11 +450,11 @@ _STR_RE = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|%[wWiIqQ]?([\[
 _PAIR = {"[": "]", "(": ")", "{": "}", "<": ">"}
 _KW_RE = re.compile(r"(?<![\w.:@$?!])(def|class|module|if|unless|while|until|case|begin|for|do|end)(?![\w?!]|:(?!:))")
 _STMT_PREFIX = re.compile(r"(?:^|[;=(,|&!\[{]|\b(?:return|then|else|do|begin|not|and|or|in))\s*$")
-_ENDLESS_DEF = re.compile(r"\bdef\s+(?:self\.)?[\w?!]+(?:\s*\([^)]*\))?\s+=(?![=~>])|\bdef\s+(?:self\.)?[\w?!]+\([^)]*\)\s*=(?![=~>])")
+_ENDLESS_DEF = _rx(r"\bdef\s+(?:self\.)?[\w?!]+(?:\s*\([^)]*\))?\s+=(?![=~>])|\bdef\s+(?:self\.)?[\w?!]+\([^)]*\)\s*=(?![=~>])")
 _DEFLIKE_BLOCK = re.compile(r"\b(?:define_method|define_singleton_method|lambda|proc|Proc\.new|task|rule|initializer|"
                             r"on_load|to_prepare|after_initialize|before|after|around|included|extended|prepended|"
                             r"class_methods|helpers|get|post|put|patch|delete|let|it|describe|context|namespace|"
-                            r"method_missing|configure|setup|run|command|action)\b[^\n]*$|->\s*(?:\([^)]*\))?\s*$")
+                            r"method_missing|configure|setup|run|command|action)\b[^\n]*$|->\s*(?:\([^)]{0,500}\)\s*)?$")
 
 
 def _blank(s):
@@ -435,6 +482,20 @@ def _mask_strings(line):
     return "".join(out)
 
 
+class _Stack(list):
+    """Open blocks, with a running count of those whose body runs later."""
+    deferred = 0
+
+    def append(self, kind):
+        self.deferred += kind in ("def", "deflike")
+        list.append(self, kind)
+
+    def pop(self):
+        kind = list.pop(self)
+        self.deferred -= kind in ("def", "deflike")
+        return kind
+
+
 def ruby_model(text):
     """Return (code, in_def, msg_lines) where `code` is text with comments blanked (same
     offsets), in_def[i] is True when line i+1 sits inside a method / deferred block, and
@@ -444,7 +505,7 @@ def ruby_model(text):
     out = []
     in_def = []
     heredoc = set()
-    stack = []
+    stack = _Stack()
     pending = []          # heredoc terminators opened on the current line
     msg_lines = set()
     mstr = None           # (quote, is_msg) while inside a multi-line string literal
@@ -458,7 +519,7 @@ def ruby_model(text):
         if pending:
             heredoc.add(idx + 1)
             out.append(raw)
-            in_def.append(any(k in ("def", "deflike") for k in stack))
+            in_def.append(stack.deferred > 0)
             term, squiggly, is_msg = pending[0]
             if is_msg:
                 msg_lines.add(idx + 1)
@@ -467,7 +528,7 @@ def ruby_model(text):
             continue
         if mstr:
             out.append(raw)
-            in_def.append(any(k in ("def", "deflike") for k in stack))
+            in_def.append(stack.deferred > 0)
             if mstr[1]:
                 msg_lines.add(idx + 1)
             if re.search(r"(?<!\\)" + re.escape(mstr[0]), raw):
@@ -475,14 +536,14 @@ def ruby_model(text):
             continue
         if in_block_comment:
             out.append(_blank(raw))
-            in_def.append(any(k in ("def", "deflike") for k in stack))
+            in_def.append(stack.deferred > 0)
             if raw.startswith("=end"):
                 in_block_comment = False
             continue
         if raw.startswith("=begin"):
             in_block_comment = True
             out.append(_blank(raw))
-            in_def.append(any(k in ("def", "deflike") for k in stack))
+            in_def.append(stack.deferred > 0)
             continue
         if raw.rstrip() == "__END__":
             data_section = True
@@ -509,18 +570,18 @@ def ruby_model(text):
             mstr = ('"', is_msg)
         elif masked.count("'") % 2 == 1 and "?'" not in masked:
             mstr = ("'", is_msg)
-        start_in = any(k in ("def", "deflike") for k in stack)
+        start_in = stack.deferred > 0
         opened_def = False
         loop_open = False
         for km in _KW_RE.finditer(masked):
             kw = km.group(1)
-            prefix = masked[:km.start()]
+            prefix = masked[max(0, km.start() - 1000):km.start()]
             if kw == "end":
                 if stack:
                     stack.pop()
                 continue
             if kw == "def":
-                if _ENDLESS_DEF.search(masked[km.start():]):
+                if _ENDLESS_DEF.search(masked[km.start():km.start() + 1000]):
                     opened_def = True
                     continue
                 stack.append("def")
@@ -551,7 +612,7 @@ def _decomment_shell(text, path):
         return re.sub(r"(?mi)^\s*(?:@?rem\b|::)[^\n]*", lambda m: _blank(m.group(0)), text)
     if p.endswith(".vbs"):
         return re.sub(r"(?m)^\s*'[^\n]*", lambda m: _blank(m.group(0)), text)
-    return re.sub(r"(?m)^\s*#(?!!)[^\n]*", lambda m: _blank(m.group(0)), text)
+    return re.sub(r"(?m)^[ \t]*#(?!!)[^\n]*", lambda m: _blank(m.group(0)), text)
 
 
 # ---------------------------------------------------------------------------
@@ -721,7 +782,7 @@ def _scan_text(text, path, findings, info, ctx, gem_files=None):
     if "remote_eval" not in live and "eval" in code:
         for m in REMOTE_ASSIGN_RE.finditer(code):
             var = m.group(1)
-            em = re.search(EVAL + r"\s*\(?\s*(?:[\w:]+\.\w+\s*\(\s*)?" + re.escape(var) + r"\b(?!\s*=[^=~])", code[m.end():])
+            em = re.search(EVAL + r"\s{0,40}\(?\s{0,40}(?:[\w:]+\.\w+\s{0,40}\(\s{0,40})?" + re.escape(var) + r"\b(?!\s{0,40}=[^=~])", code[m.end():])
             if em:
                 n = lines.line(m.end() + em.start())
                 add("CRITICAL", "remote_eval", "Remote Code Eval",
@@ -732,7 +793,7 @@ def _scan_text(text, path, findings, info, ctx, gem_files=None):
     if "request_eval" not in live and "eval" in code:
         for m in REQ_ASSIGN_RE.finditer(code):
             var = m.group(1) or m.group(2) or m.group(3)
-            em = re.search(r"\beval\s*\(?\s*(?:[\w:]+\.\w+\s*\(\s*){0,3}" + re.escape(var) + r"\b", code[m.end():m.end() + 2000])
+            em = re.search(r"\beval\s{0,40}\(?\s{0,40}(?:[\w:]+\.\w+\s{0,40}\(\s{0,40}){0,3}" + re.escape(var) + r"\b", code[m.end():m.end() + 2000])
             if em:
                 n = lines.line(m.end() + em.start())
                 add("CRITICAL", "request_eval", "Request-Triggered Eval Backdoor",
@@ -797,7 +858,7 @@ def _scan_text(text, path, findings, info, ctx, gem_files=None):
         for dm in re.finditer(r"(?m)^[ \t]*(@{0,2}\w+)\s*=\s*[^\n]{0,60}(?:Base64\.(?:strict_|urlsafe_)?decode64|\.unpack1?\s*\(\s*['\"]m)",
                               code):
             v = re.escape(dm.group(1))
-            em = re.search(r"(?:\b(?:system|spawn|exec)\s*\(?\s*|IO\.popen\s*\(\s*|Open3\.\w+\s*\(\s*|`[^`\n]*#\{)%s\b" % v,
+            em = re.search(r"(?:\b(?:system|spawn|exec)\s{0,40}\(?\s{0,40}|IO\.popen\s{0,40}\(\s{0,40}|Open3\.\w+\s{0,40}\(\s{0,40}|`[^`\n]*#\{)%s\b" % v,
                            code[dm.end():dm.end() + 3000])
             if em:
                 n = lines.line(dm.end() + em.start())
@@ -806,8 +867,8 @@ def _scan_text(text, path, findings, info, ctx, gem_files=None):
                     src_lines[n - 1] if n - 1 < len(src_lines) else "")
                 break
         if not any(f["id"] == "encoded_exec" for f in local):
-            em = re.search(r"\b(?:system|spawn|exec)\s*\(?\s*Base64\.(?:strict_|urlsafe_)?decode64\s*\(|"
-                           r"IO\.popen\s*\(\s*Base64\.(?:strict_|urlsafe_)?decode64\s*\(", code)
+            em = re.search(r"\b(?:system|spawn|exec)\s{0,40}\(?\s{0,40}Base64\.(?:strict_|urlsafe_)?decode64\s{0,40}\(|"
+                           r"IO\.popen\s{0,40}\(\s{0,40}Base64\.(?:strict_|urlsafe_)?decode64\s{0,40}\(", code)
             if em:
                 n = lines.line(em.start())
                 add("HIGH", "encoded_exec", "Decoded Command Executed", "Runs a base64-hidden command", n,
@@ -816,7 +877,7 @@ def _scan_text(text, path, findings, info, ctx, gem_files=None):
     if "reverse_shell" not in live and re.search(r"\bTCPSocket\.(?:new|open)|\bTCPServer\.new|tcp_server_loop|\bSocket\.tcp\b", code):
         for rm in re.finditer(r"(?m)\b(\w+)\s*=\s*\w+\.(?:gets|readline|recv|read|readpartial)\b", code):
             v = re.escape(rm.group(1))
-            em = re.search(r"(?:\bOpen3\.\w+|\bIO\.popen|\b(?:system|spawn|exec)|%%x\(|`)\s*\(?\s*(?:\"#\{\s*)?%s\b" % v,
+            em = re.search(r"(?:\bOpen3\.\w+|\bIO\.popen|\b(?:system|spawn|exec)|%%x\(|`)\s{0,40}\(?\s{0,40}(?:\"#\{\s{0,40})?%s\b" % v,
                            code[rm.end():rm.end() + 1500])
             if em:
                 n = lines.line(rm.end() + em.start())
@@ -970,20 +1031,20 @@ def gemspec_meta(text):
     m = re.search(r"\.version\s*=\s*['\"]([^'\"]+)", text)
     if m:
         meta["version"] = m.group(1)
-    for m in re.finditer(r"\.extensions\s*(?:=|<<|\+=|\.concat)\s*\(?\s*(?:%w[\[(]([^\])]*)[\])]|\[([^\]]*)\]|['\"]([^'\"]+)['\"])", text):
+    for m in re.finditer(r"\.extensions\s{0,40}(?:=|<<|\+=|\.concat)\s{0,40}\(?\s{0,40}(?:%w[\[(]([^\])]*)[\])]|\[([^\]]*)\]|['\"]([^'\"]+)['\"])", text):
         if m.group(1):
             meta["extensions"] += m.group(1).split()
         elif m.group(2):
             meta["extensions"] += re.findall(r"['\"]([^'\"]+)['\"]", m.group(2))
         elif m.group(3):
             meta["extensions"].append(m.group(3))
-    m = re.search(r"\.require_paths\s*=\s*(?:%w[\[(]([^\])]*)[\])]|\[([^\]]*)\])", text)
+    m = re.search(r"\.require_paths\s{0,40}=\s{0,40}(?:%w[\[(]([^\])]*)[\])]|\[([^\]]*)\])", text)
     if m:
         meta["require_paths"] = (m.group(1) or "").split() or re.findall(r"['\"]([^'\"]+)['\"]", m.group(2) or "") or ["lib"]
     m = re.search(r"\.bindir\s*=\s*['\"]([^'\"]+)", text)
     if m:
         meta["bindir"] = m.group(1)
-    m = re.search(r"\.post_install_message\s*=\s*(?:<<[~-]?['\"]?(\w+)['\"]?\n(.*?)\n\s*\1|['\"]([^'\"]*)['\"])", text, re.S)
+    m = re.search(r"\.post_install_message\s{0,40}=\s{0,40}(?:<<[~-]?['\"]?(\w+)['\"]?\n(.*?)\n\s{0,40}\1|['\"]([^'\"]*)['\"])", text, re.S)
     if m:
         meta["post_install_message"] = m.group(2) or m.group(3)
     return meta
@@ -1005,24 +1066,24 @@ def _resolve_requires(files, entry, out, require_paths, follow_lib=True):
     out.add(entry)
     text = files[entry]
     base = posixpath.dirname(entry)
-    for m in re.finditer(r"\brequire_relative\s*\(?\s*['\"]([^'\"#]+)['\"]", text):
+    for m in re.finditer(r"\brequire_relative\s{0,40}\(?\s{0,40}['\"]([^'\"#]+)['\"]", text):
         cand = _norm(posixpath.join(base, m.group(1)))
         for c in (cand, cand + ".rb"):
             if c in files:
                 _resolve_requires(files, c, out, require_paths, follow_lib)
                 break
-    for m in re.finditer(r"\b(?:load|require)\s*\(?\s*File\.(?:join|expand_path)\s*\(\s*(?:__dir__|File\.dirname\(\s*__FILE__\s*\))\s*,\s*['\"]([^'\"#]+)['\"]", text):
+    for m in re.finditer(r"\b(?:load|require)\s{0,40}\(?\s{0,40}File\.(?:join|expand_path)\s{0,40}\(\s{0,40}(?:__dir__|File\.dirname\(\s{0,40}__FILE__\s{0,40}\))\s{0,40},\s{0,40}['\"]([^'\"#]+)['\"]", text):
         cand = _norm(posixpath.join(base, m.group(1)))
         for c in (cand, cand + ".rb"):
             if c in files:
                 _resolve_requires(files, c, out, require_paths, follow_lib)
                 break
-    for m in re.finditer(r"\bload\s*\(?\s*['\"]([^'\"#]+\.(?:rb|rake))['\"]", text):
+    for m in re.finditer(r"\bload\s{0,40}\(?\s{0,40}['\"]([^'\"#]+\.(?:rb|rake))['\"]", text):
         cand = _norm(posixpath.join(base, m.group(1)))
         if cand in files:
             _resolve_requires(files, cand, out, require_paths, follow_lib)
     if follow_lib:
-        for m in re.finditer(r"(?m)^\s*require\s*\(?\s*['\"]([\w/\-.]+)['\"]", text):
+        for m in re.finditer(r"(?m)^[ \t]*require\s{0,40}\(?\s{0,40}['\"]([\w/\-.]+)['\"]", text):
             for rp in require_paths:
                 c = _norm(posixpath.join(rp, m.group(1) + ".rb"))
                 if c in files:
@@ -1189,6 +1250,7 @@ def _summarise(findings, info, label):
 
 def scan(content, label="<text>", ctx="install"):
     """Scan a bare string. Treated as install-time code by default (the conservative case)."""
+    content = _unpad(content)
     findings, info = [], []
     _scan_text(content, label, findings, info, ctx)
     return _summarise(findings, info, label)
@@ -1248,9 +1310,9 @@ def files_from_gem(data):
         inner = None
         for m in outer.getmembers():
             if m.name == "metadata.gz":
-                meta_text = gzip.decompress(outer.extractfile(m).read()).decode("utf-8", "replace")
+                meta_text = _text(gzip.decompress(outer.extractfile(m).read()))
             elif m.name == "metadata":
-                meta_text = outer.extractfile(m).read().decode("utf-8", "replace")
+                meta_text = _text(outer.extractfile(m).read())
             elif m.name == "data.tar.gz":
                 inner = outer.extractfile(m).read()
         if inner is not None:
@@ -1270,10 +1332,10 @@ def files_from_gem(data):
                     fh = tf.extractfile(m)
                     if fh:
                         raw = fh.read()
-                        if b"\x00" in raw[:4096]:
+                        if _binary(raw):
                             heads[name] = raw[:8]
                             continue
-                        files[name] = raw.decode("utf-8", "replace")
+                        files[name] = _text(raw)
     meta = parse_metadata(meta_text) if meta_text else {}
     meta["_local"] = False
     return meta, files, heads
@@ -1291,7 +1353,7 @@ def files_from_dir(root):
                 if rel in ("metadata", "metadata.gz", "metadata.yml"):
                     with open(p, "rb") as fh:
                         raw = fh.read()
-                    meta = parse_metadata((gzip.decompress(raw) if rel.endswith(".gz") else raw).decode("utf-8", "replace"))
+                    meta = parse_metadata(_text((gzip.decompress(raw) if rel.endswith(".gz") else raw)))
                     continue
                 if rel.lower().endswith(DISGUISE_EXT):
                     with open(p, "rb") as fh:
@@ -1301,10 +1363,10 @@ def files_from_dir(root):
                     continue
                 with open(p, "rb") as fh:
                     raw = fh.read()
-                if b"\x00" in raw[:4096]:
+                if _binary(raw):
                     heads[rel] = raw[:8]
                     continue
-                files[rel] = raw.decode("utf-8", "replace")
+                files[rel] = _text(raw)
             except OSError:
                 pass
     meta["_local"] = not meta.get("name")
@@ -1406,7 +1468,7 @@ def main(argv=None):
                     b = os.path.basename(a)
                     c = "install" if b in ("extconf.rb", "mkrf_conf.rb") else "plugin" if b == "rubygems_plugin.rb" \
                         else "gemspec" if b.endswith(".gemspec") else "lib"
-                    targets.append((a, (lambda p=a, c=c: scan(open(p, encoding="utf-8", errors="replace").read(), p, c))))
+                    targets.append((a, (lambda p=a, c=c: scan(_text(open(p, "rb").read()), p, c))))
             else:
                 targets.append((a, (lambda s=a: audit_registry(s, install_only))))
     results, worst = [], "SAFE"
